@@ -1,5 +1,5 @@
-import { google } from "npm:googleapis@140.0.1";
-import { JWT } from "npm:google-auth-library@9.14.1";
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -16,6 +16,7 @@ interface LeaderboardEntry {
   percentage: number;
   status: string;
   department?: string;
+  time_taken?: number;
 }
 
 Deno.serve(async (req: Request) => {
@@ -27,60 +28,27 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    // Support both plain and VITE-prefixed env var names (local dev may use VITE_ vars)
-    const serviceAccountEmail =
-      Deno.env.get("GOOGLE_SERVICE_ACCOUNT_EMAIL") || Deno.env.get("VITE_GOOGLE_SERVICE_ACCOUNT_EMAIL");
-    let privateKeyRaw =
-      Deno.env.get("GOOGLE_PRIVATE_KEY") || Deno.env.get("VITE_GOOGLE_PRIVATE_KEY") || Deno.env.get("VITE_GOOGLE_PRIVATE_KEY");
-    const spreadsheetId =
-      Deno.env.get("GOOGLE_SPREADSHEET_ID") || Deno.env.get("VITE_GOOGLE_SPREADSHEET_ID");
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const supabaseKey = Deno.env.get("SUPABASE_ANON_KEY");
 
-    if (!serviceAccountEmail || !privateKeyRaw || !spreadsheetId) {
-      throw new Error("Missing required environment variables (expected GOOGLE_* or VITE_GOOGLE_*")
+    if (!supabaseUrl || !supabaseKey) {
+      throw new Error("Missing Supabase environment variables");
     }
 
-    // Trim surrounding quotes if present (common when private key is quoted in .env)
-    privateKeyRaw = privateKeyRaw.trim();
-    if ((privateKeyRaw.startsWith('"') && privateKeyRaw.endsWith('"')) || (privateKeyRaw.startsWith("'") && privateKeyRaw.endsWith("'"))) {
-      privateKeyRaw = privateKeyRaw.slice(1, -1);
+    const supabase = createClient(supabaseUrl, supabaseKey);
+
+    const { data: participants, error } = await supabase
+      .from("participants")
+      .select("*")
+      .order("score", { ascending: false })
+      .order("time_taken", { ascending: true });
+
+    if (error) {
+      console.error("Supabase query error:", error);
+      throw new Error(`Database query failed: ${error.message}`);
     }
 
-    // Replace literal "\\n" sequences with real newlines. If the key already contains newlines this is a no-op.
-    const cleanKey = privateKeyRaw.replace(/\\n/g, "\n");
-
-    // Basic sanity checks for better error messages
-    console.log("Using service account:", serviceAccountEmail);
-    console.log("Using spreadsheetId:", spreadsheetId);
-    console.log("Private key looks valid:", typeof cleanKey === "string" && cleanKey.includes("BEGIN PRIVATE KEY") && cleanKey.length > 50);
-
-    let client: JWT;
-    try {
-      client = new JWT({
-        email: serviceAccountEmail,
-        key: cleanKey,
-        scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
-      });
-    } catch (err) {
-      console.error("Error creating JWT client:", err instanceof Error ? err.message : String(err));
-      throw new Error("Auth initialization failed: " + (err instanceof Error ? err.message : String(err)));
-    }
-
-    const sheets = google.sheets({ version: "v4", auth: client });
-
-    let response;
-    try {
-      response = await sheets.spreadsheets.values.get({
-        spreadsheetId,
-        range: "A2:F",
-      });
-    } catch (err) {
-      console.error("Error fetching spreadsheet values:", err instanceof Error ? err.message : String(err));
-      throw new Error("Spreadsheet read failed: " + (err instanceof Error ? err.message : String(err)));
-    }
-
-    const rows = response.data.values;
-
-    if (!rows || rows.length === 0) {
+    if (!participants || participants.length === 0) {
       return new Response(
         JSON.stringify({
           participants: [],
@@ -96,35 +64,28 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const entries: LeaderboardEntry[] = rows.map((row: string[], index: number) => {
-      const score = parseInt(row[1]) || 0;
-      const maxPoints = parseInt(row[2]) || 100;
-      const percentage = maxPoints > 0 ? Math.round((score / maxPoints) * 100) : 0;
+    const entries: LeaderboardEntry[] = participants.map((row, index) => {
+      const maxPoints = 1000;
+      const percentage = maxPoints > 0 ? Math.round((row.score / maxPoints) * 100) : 0;
 
       return {
-        id: `entry-${index + 1}`,
-        name: row[0] || "Unknown",
-        score,
+        id: row.id,
+        name: row.name,
+        score: row.score || 0,
         maxPoints,
         percentage,
-        status: row[3] || "active",
-        department: row[4] || "General",
-        rank: 0,
+        status: "active",
+        department: row.department || "General",
+        rank: index + 1,
+        time_taken: row.time_taken,
       };
     });
 
-    const sortedEntries = entries
-      .sort((a, b) => b.score - a.score)
-      .map((entry, index) => ({
-        ...entry,
-        rank: index + 1,
-      }));
-
     return new Response(
       JSON.stringify({
-        participants: sortedEntries,
+        participants: entries,
         lastSync: new Date().toISOString(),
-        totalParticipants: sortedEntries.length,
+        totalParticipants: entries.length,
       }),
       {
         headers: {
